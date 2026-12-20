@@ -110,7 +110,14 @@ pub(crate) fn open(identity: &Identity, id: &[u8], ciphertext: &[u8]) -> Result<
             continue;
         };
         if let Some(text) = state.open(id, ciphertext)? {
-            values.insert(name, state.encode());
+            // Too long to be read back, it goes: left as it was, it would open
+            // this message again.
+            let spent = state.encode();
+            if spent.len() > LONGEST_CHUNK {
+                values.remove(&name);
+            } else {
+                values.insert(name, spent);
+            }
             return Ok(Some(text));
         }
     }
