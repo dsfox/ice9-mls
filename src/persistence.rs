@@ -97,6 +97,8 @@ impl Identity {
             values.insert(key, value);
         }
 
+        crate::kept::drop_expired(&mut values);
+
         let provider = OpenMlsRustCrypto::default();
         {
             let mut storage = provider
@@ -120,12 +122,12 @@ impl Identity {
     }
 }
 
-fn write_chunk(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_chunk(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     let _ = out.write_all(bytes);
 }
 
-fn read_chunk(cursor: &mut Cursor<&[u8]>) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_chunk(cursor: &mut Cursor<&[u8]>) -> Result<Vec<u8>, Error> {
     let mut length = [0u8; 4];
     cursor
         .read_exact(&mut length)

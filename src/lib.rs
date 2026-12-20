@@ -11,6 +11,7 @@
 //! it was chosen over MTProto's secret chats.
 
 pub mod ffi;
+mod kept;
 pub mod keylog;
 pub mod persistence;
 pub mod recovery;
@@ -278,14 +279,23 @@ impl Group {
             // there is no way to reach the offered epoch from what it has.
             //
             // What goes with the old state is the ability to open ciphertexts
-            // from before, and that is not a loss - whatever could be read is
-            // already stored as words, and whatever could not was never going
+            // from before. Whatever was read is already stored as words, and
+            // whatever this device was not given the keys for was never going
             // to open.
             //
             // Refusing instead left somebody sitting outside a group they had
             // been invited back into, every message hidden and nothing saying
             // why (#40).
-            Self::forget(identity, &id)?;
+            //
+            // Except what had not arrived, or had and was not opened yet: for
+            // that the old state is put aside (#311). Unless this device was
+            // told it was taken out, which is when it was put aside already.
+            if kept.inner.is_active() {
+                if let Some(state) = kept::state_of(identity, &id)? {
+                    kept::put_aside(identity, &id, state)?;
+                }
+            }
+            Self::delete(identity, &id)?;
         }
 
         let inner = builder
@@ -332,6 +342,11 @@ impl Group {
     /// again cannot use what it kept, and holding on to it is what stops the
     /// invitation being taken.
     pub fn forget(identity: &Identity, id: &[u8]) -> Result<(), Error> {
+        kept::drop_all(identity, id)?;
+        Self::delete(identity, id)
+    }
+
+    fn delete(identity: &Identity, id: &[u8]) -> Result<(), Error> {
         match Self::load(identity, id)? {
             Some(mut group) => group
                 .inner
@@ -370,7 +385,24 @@ impl Group {
     /// Returns the plaintext for an application message and nothing for a
     /// handshake one - the caller does not need to know which arrived, only to
     /// hand everything here.
+    ///
+    /// What the conversation refuses is tried with the keys it had before this
+    /// device was taken out of it and let in again (#311).
     pub fn decrypt(
+        &mut self,
+        identity: &Identity,
+        ciphertext: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let said = self.decrypt_now(identity, ciphertext);
+        if said.is_err() {
+            if let Some(text) = kept::open(identity, &self.id(), ciphertext)? {
+                return Ok(Some(text));
+            }
+        }
+        said
+    }
+
+    fn decrypt_now(
         &mut self,
         identity: &Identity,
         ciphertext: &[u8],
@@ -400,9 +432,7 @@ impl Group {
                 "cannot process the message: CannotDecryptOwnMessage".into(),
             )),
             ProcessedMessageContent::StagedCommitMessage(commit) => {
-                self.inner
-                    .merge_staged_commit(&identity.provider, *commit)
-                    .map_err(|e| Error::Group(format!("cannot apply the commit: {e:?}")))?;
+                self.merge(identity, *commit)?;
                 Ok(None)
             }
             // Proposals on their own change nothing until they are committed.
@@ -674,14 +704,29 @@ impl Group {
                 Ok(false)
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                self.inner
-                    .merge_staged_commit(&identity.provider, *staged)
-                    .map_err(|e| Error::Group(format!("cannot apply the commit: {e:?}")))?;
+                self.merge(identity, *staged)?;
                 Ok(true)
             }
             _ => Err(Error::Message(
                 "what arrived through the commit box was not a commit".into(),
             )),
+        }
+    }
+
+    /// Applies somebody else's commit. One that takes this device out leaves a
+    /// conversation that refuses everything, so what it was is put aside (#311).
+    fn merge(&mut self, identity: &Identity, staged: StagedCommit) -> Result<(), Error> {
+        let last = if staged.self_removed() {
+            kept::state_of(identity, &self.id())?
+        } else {
+            None
+        };
+        self.inner
+            .merge_staged_commit(&identity.provider, staged)
+            .map_err(|e| Error::Group(format!("cannot apply the commit: {e:?}")))?;
+        match last {
+            Some(state) => kept::put_aside(identity, &self.id(), state),
+            None => Ok(()),
         }
     }
 
