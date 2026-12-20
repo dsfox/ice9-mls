@@ -11,7 +11,9 @@
 //! once: the ratchet's step is written back here like everywhere else.
 //!
 //! It is a trade against forward secrecy, so it is bounded twice: the last two
-//! states of a conversation, and no state for longer than a month.
+//! states of a conversation, and no state for longer than a month. A device that
+//! was taken out and never let in again also has what openmls leaves in the
+//! conversation itself, which nothing here can open a message with.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -133,8 +135,20 @@ pub(crate) fn drop_all(identity: &Identity, id: &[u8]) -> Result<(), Error> {
 /// Drops what has been kept for longer than it may be, of every conversation.
 /// Called whenever a device is read back, written out or asked for an old key.
 pub(crate) fn drop_expired(values: &mut Entries) {
-    let then = now().saturating_sub(LIFE);
+    let now = now();
+    let then = now.saturating_sub(LIFE);
     values.retain(|name, _| put_at(name).map_or(true, |(at, _)| at >= then));
+
+    // Put aside while the clock was ahead: their month begins now, or they
+    // would outlast the difference. Oldest first, to stay in the same order.
+    let mut ahead: Vec<Vec<u8>> =
+        values.keys().filter(|name| put_at(name).map_or(false, |(at, _)| at > now)).cloned().collect();
+    ahead.sort_unstable();
+    for (rank, name) in ahead.iter().enumerate() {
+        if let (Some(value), Some((_, id))) = (values.remove(name), put_at(name)) {
+            values.insert(key(now - (ahead.len() - 1 - rank) as u64, id), value);
+        }
+    }
 }
 
 /// The states put aside for one conversation, newest first.
@@ -262,6 +276,28 @@ mod tests {
         let (bob, _, _) = let_in_again();
         age(&bob, LIFE + 1);
         assert!(!holds_any(&bob.export().unwrap()), "an expired key was written out again");
+    }
+
+    /// The phone's clock was years ahead when the states were put aside, and
+    /// has been set right since.
+    #[test]
+    fn a_clock_that_was_ahead_does_not_keep_a_state_for_years() {
+        let (bob, id, _) = let_in_again();
+        put_aside(&bob, &id, Kept { epoch: 7, entries: Entries::new() }).unwrap();
+        let ahead = 4 * 365 * 86_400 * 1000;
+        {
+            let mut values = bob.provider.storage().values.write().unwrap();
+            for name in names_of(&values, &id) {
+                let value = values.remove(&name).unwrap();
+                values.insert(key(put_at(&name).unwrap().0 + ahead, &id), value);
+            }
+        }
+        bob.export().unwrap();
+        let values = bob.provider.storage().values.read().unwrap();
+        let names = names_of(&values, &id);
+        assert_eq!(names.len(), 2, "a wrong clock cost the keys");
+        assert!(names.iter().all(|name| put_at(name).unwrap().0 <= now()), "kept for years");
+        assert_eq!(Kept::decode(&values[&names[0]]).unwrap().epoch, 7, "the newest is not first any more");
     }
 
     #[test]

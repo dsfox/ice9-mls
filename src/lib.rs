@@ -264,8 +264,8 @@ impl Group {
         let id = info.group_id().as_slice().to_vec();
         let offered = info.epoch().as_u64();
 
-        if let Some(kept) = Self::load(identity, &id)? {
-            if kept.epoch() >= offered {
+        let kept = match Self::load(identity, &id)? {
+            Some(kept) if kept.epoch() >= offered => {
                 // Already in it, and no further behind than the invitation.
                 // The same welcome arrives more than once on ordinary routes,
                 // and throwing away a working conversation to rebuild it from
@@ -273,6 +273,17 @@ impl Group {
                 // since.
                 return Ok(kept);
             }
+            behind => behind,
+        };
+
+        // Read whole before anything is let go of: one that cannot be taken
+        // must not cost the conversation it names.
+        let staged = builder
+            .replace_old_group()
+            .build()
+            .map_err(|e| Error::Group(format!("cannot read the invitation: {e:?}")))?;
+
+        if let Some(kept) = kept {
             // Further along than anything this device kept, which means the
             // person was taken out and let back in: the group moved on through
             // commits addressed to members, and this device was not one, so
@@ -298,9 +309,7 @@ impl Group {
             Self::delete(identity, &id)?;
         }
 
-        let inner = builder
-            .build()
-            .map_err(|e| Error::Group(format!("cannot read the invitation: {e:?}")))?
+        let inner = staged
             .into_group(&identity.provider)
             .map_err(|e| Error::Group(format!("cannot join the group: {e:?}")))?;
         Ok(Self { inner })
@@ -752,6 +761,40 @@ impl Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An invitation that cannot be taken costs nothing: the conversation it
+    /// would have replaced still reads and writes.
+    #[test]
+    fn an_invitation_that_cannot_be_taken_leaves_the_conversation_alone() {
+        let alice = Identity::new(b"1/alice").unwrap();
+        let bob = Identity::new(b"2/bob").unwrap();
+        let mut alices = Group::create(&alice).unwrap();
+        let invitation = alices.add_member(&alice, &bob.key_package().unwrap()).unwrap();
+        alices.accept_own_commit(&alice).unwrap();
+        let id = Group::join(&bob, &invitation.welcome).unwrap().id();
+
+        // Of the same name, further on, and without the tree it takes to join.
+        let other = Identity::new(b"3/other").unwrap();
+        let mut inner = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(&id))
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(false)
+            .build(&other.provider, &other.signer, other.credential.clone())
+            .unwrap();
+        for _ in 0..5 {
+            inner.self_update(&other.provider, &other.signer, LeafNodeParameters::default()).unwrap();
+            inner.merge_pending_commit(&other.provider).unwrap();
+        }
+        let broken = Group { inner }.add_member(&other, &bob.key_package().unwrap()).unwrap();
+        let refused = Group::join(&bob, &broken.welcome).err().expect("it was taken");
+        assert!(format!("{refused:?}").contains("MissingRatchetTree"), "{refused:?}");
+
+        let mut bobs = Group::load(&bob, &id).unwrap().expect("the conversation is gone");
+        let said = alices.encrypt(&alice, b"still here").unwrap();
+        assert_eq!(bobs.decrypt(&bob, &said).unwrap().unwrap(), b"still here");
+        let answer = bobs.encrypt(&bob, b"me too").unwrap();
+        assert_eq!(alices.decrypt(&alice, &answer).unwrap().unwrap(), b"me too");
+    }
 
     /// The whole point of step one, stated once: two devices, a group, and a
     /// message that survives the trip.
