@@ -25,6 +25,8 @@ use crate::{Error, Identity, CIPHERSUITE};
 
 const MAGIC: &[u8; 4] = b"2BMS";
 const VERSION: u8 = 1;
+/// No one value is longer, or the device it belongs to is refused whole.
+pub(crate) const LONGEST_CHUNK: usize = 64 * 1024 * 1024;
 
 impl Identity {
     /// Writes out everything this device needs to carry on: its key, its
@@ -40,12 +42,13 @@ impl Identity {
         write_chunk(&mut out, &public);
         write_chunk(&mut out, &self.name);
 
-        let values = self
+        let mut values = self
             .provider
             .storage()
             .values
-            .read()
+            .write()
             .map_err(|_| Error::Crypto("the storage is poisoned".into()))?;
+        crate::kept::drop_expired(&mut values);
 
         out.extend_from_slice(&(values.len() as u32).to_be_bytes());
         for (key, value) in values.iter() {
@@ -97,6 +100,8 @@ impl Identity {
             values.insert(key, value);
         }
 
+        crate::kept::drop_expired(&mut values);
+
         let provider = OpenMlsRustCrypto::default();
         {
             let mut storage = provider
@@ -120,12 +125,12 @@ impl Identity {
     }
 }
 
-fn write_chunk(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_chunk(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     let _ = out.write_all(bytes);
 }
 
-fn read_chunk(cursor: &mut Cursor<&[u8]>) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_chunk(cursor: &mut Cursor<&[u8]>) -> Result<Vec<u8>, Error> {
     let mut length = [0u8; 4];
     cursor
         .read_exact(&mut length)
@@ -133,7 +138,7 @@ fn read_chunk(cursor: &mut Cursor<&[u8]>) -> Result<Vec<u8>, Error> {
 
     let length = u32::from_be_bytes(length) as usize;
     // A length read from a file is somebody's claim until it has been looked at.
-    if length > 64 * 1024 * 1024 {
+    if length > LONGEST_CHUNK {
         return Err(Error::Crypto(format!(
             "the stored state claims a value of {length} bytes"
         )));

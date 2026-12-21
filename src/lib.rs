@@ -11,6 +11,7 @@
 //! it was chosen over MTProto's secret chats.
 
 pub mod ffi;
+mod kept;
 pub mod keylog;
 pub mod persistence;
 pub mod recovery;
@@ -263,8 +264,8 @@ impl Group {
         let id = info.group_id().as_slice().to_vec();
         let offered = info.epoch().as_u64();
 
-        if let Some(kept) = Self::load(identity, &id)? {
-            if kept.epoch() >= offered {
+        let kept = match Self::load(identity, &id)? {
+            Some(kept) if kept.epoch() >= offered => {
                 // Already in it, and no further behind than the invitation.
                 // The same welcome arrives more than once on ordinary routes,
                 // and throwing away a working conversation to rebuild it from
@@ -272,25 +273,43 @@ impl Group {
                 // since.
                 return Ok(kept);
             }
+            behind => behind,
+        };
+
+        // Read whole before anything is let go of: one that cannot be taken
+        // must not cost the conversation it names.
+        let staged = builder
+            .replace_old_group()
+            .build()
+            .map_err(|e| Error::Group(format!("cannot read the invitation: {e:?}")))?;
+
+        if let Some(kept) = kept {
             // Further along than anything this device kept, which means the
             // person was taken out and let back in: the group moved on through
             // commits addressed to members, and this device was not one, so
             // there is no way to reach the offered epoch from what it has.
             //
             // What goes with the old state is the ability to open ciphertexts
-            // from before, and that is not a loss - whatever could be read is
-            // already stored as words, and whatever could not was never going
+            // from before. Whatever was read is already stored as words, and
+            // whatever this device was not given the keys for was never going
             // to open.
             //
             // Refusing instead left somebody sitting outside a group they had
             // been invited back into, every message hidden and nothing saying
             // why (#40).
-            Self::forget(identity, &id)?;
+            //
+            // Except what had not arrived, or had and was not opened yet: for
+            // that the old state is put aside (#311). Unless this device was
+            // told it was taken out, which is when it was put aside already.
+            if kept.inner.is_active() {
+                if let Some(state) = kept::state_of(identity, &id)? {
+                    kept::put_aside(identity, &id, state)?;
+                }
+            }
+            Self::delete(identity, &id)?;
         }
 
-        let inner = builder
-            .build()
-            .map_err(|e| Error::Group(format!("cannot read the invitation: {e:?}")))?
+        let inner = staged
             .into_group(&identity.provider)
             .map_err(|e| Error::Group(format!("cannot join the group: {e:?}")))?;
         Ok(Self { inner })
@@ -332,6 +351,11 @@ impl Group {
     /// again cannot use what it kept, and holding on to it is what stops the
     /// invitation being taken.
     pub fn forget(identity: &Identity, id: &[u8]) -> Result<(), Error> {
+        kept::drop_all(identity, id)?;
+        Self::delete(identity, id)
+    }
+
+    fn delete(identity: &Identity, id: &[u8]) -> Result<(), Error> {
         match Self::load(identity, id)? {
             Some(mut group) => group
                 .inner
@@ -370,7 +394,24 @@ impl Group {
     /// Returns the plaintext for an application message and nothing for a
     /// handshake one - the caller does not need to know which arrived, only to
     /// hand everything here.
+    ///
+    /// What the conversation refuses is tried with the keys it had before this
+    /// device was taken out of it and let in again (#311).
     pub fn decrypt(
+        &mut self,
+        identity: &Identity,
+        ciphertext: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let said = self.decrypt_now(identity, ciphertext);
+        if said.is_err() {
+            if let Some(text) = kept::open(identity, &self.id(), ciphertext)? {
+                return Ok(Some(text));
+            }
+        }
+        said
+    }
+
+    fn decrypt_now(
         &mut self,
         identity: &Identity,
         ciphertext: &[u8],
@@ -400,9 +441,7 @@ impl Group {
                 "cannot process the message: CannotDecryptOwnMessage".into(),
             )),
             ProcessedMessageContent::StagedCommitMessage(commit) => {
-                self.inner
-                    .merge_staged_commit(&identity.provider, *commit)
-                    .map_err(|e| Error::Group(format!("cannot apply the commit: {e:?}")))?;
+                self.merge(identity, *commit)?;
                 Ok(None)
             }
             // Proposals on their own change nothing until they are committed.
@@ -674,14 +713,29 @@ impl Group {
                 Ok(false)
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                self.inner
-                    .merge_staged_commit(&identity.provider, *staged)
-                    .map_err(|e| Error::Group(format!("cannot apply the commit: {e:?}")))?;
+                self.merge(identity, *staged)?;
                 Ok(true)
             }
             _ => Err(Error::Message(
                 "what arrived through the commit box was not a commit".into(),
             )),
+        }
+    }
+
+    /// Applies somebody else's commit. One that takes this device out leaves a
+    /// conversation that refuses everything, so what it was is put aside (#311).
+    fn merge(&mut self, identity: &Identity, staged: StagedCommit) -> Result<(), Error> {
+        let last = if staged.self_removed() {
+            kept::state_of(identity, &self.id())?
+        } else {
+            None
+        };
+        self.inner
+            .merge_staged_commit(&identity.provider, staged)
+            .map_err(|e| Error::Group(format!("cannot apply the commit: {e:?}")))?;
+        match last {
+            Some(state) => kept::put_aside(identity, &self.id(), state),
+            None => Ok(()),
         }
     }
 
@@ -707,6 +761,40 @@ impl Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An invitation that cannot be taken costs nothing: the conversation it
+    /// would have replaced still reads and writes.
+    #[test]
+    fn an_invitation_that_cannot_be_taken_leaves_the_conversation_alone() {
+        let alice = Identity::new(b"1/alice").unwrap();
+        let bob = Identity::new(b"2/bob").unwrap();
+        let mut alices = Group::create(&alice).unwrap();
+        let invitation = alices.add_member(&alice, &bob.key_package().unwrap()).unwrap();
+        alices.accept_own_commit(&alice).unwrap();
+        let id = Group::join(&bob, &invitation.welcome).unwrap().id();
+
+        // Of the same name, further on, and without the tree it takes to join.
+        let other = Identity::new(b"3/other").unwrap();
+        let mut inner = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(&id))
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(false)
+            .build(&other.provider, &other.signer, other.credential.clone())
+            .unwrap();
+        for _ in 0..5 {
+            inner.self_update(&other.provider, &other.signer, LeafNodeParameters::default()).unwrap();
+            inner.merge_pending_commit(&other.provider).unwrap();
+        }
+        let broken = Group { inner }.add_member(&other, &bob.key_package().unwrap()).unwrap();
+        let refused = Group::join(&bob, &broken.welcome).err().expect("it was taken");
+        assert!(format!("{refused:?}").contains("MissingRatchetTree"), "{refused:?}");
+
+        let mut bobs = Group::load(&bob, &id).unwrap().expect("the conversation is gone");
+        let said = alices.encrypt(&alice, b"still here").unwrap();
+        assert_eq!(bobs.decrypt(&bob, &said).unwrap().unwrap(), b"still here");
+        let answer = bobs.encrypt(&bob, b"me too").unwrap();
+        assert_eq!(alices.decrypt(&alice, &answer).unwrap().unwrap(), b"me too");
+    }
 
     /// The whole point of step one, stated once: two devices, a group, and a
     /// message that survives the trip.
