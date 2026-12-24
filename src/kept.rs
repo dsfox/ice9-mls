@@ -135,18 +135,34 @@ pub(crate) fn drop_all(identity: &Identity, id: &[u8]) -> Result<(), Error> {
 /// Drops what has been kept for longer than it may be, of every conversation.
 /// Called whenever a device is read back, written out or asked for an old key.
 pub(crate) fn drop_expired(values: &mut Entries) {
-    let now = now();
+    drop_expired_at(values, now());
+}
+
+fn drop_expired_at(values: &mut Entries, now: u64) {
     let then = now.saturating_sub(LIFE);
     values.retain(|name, _| put_at(name).map_or(true, |(at, _)| at >= then));
 
     // Put aside while the clock was ahead: their month begins now, or they
-    // would outlast the difference. Oldest first, to stay in the same order.
-    let mut ahead: Vec<Vec<u8>> =
-        values.keys().filter(|name| put_at(name).map_or(false, |(at, _)| at > now)).cloned().collect();
-    ahead.sort_unstable();
-    for (rank, name) in ahead.iter().enumerate() {
-        if let (Some(value), Some((_, id))) = (values.remove(name), put_at(name)) {
-            values.insert(key(now - (ahead.len() - 1 - rank) as u64, id), value);
+    // would outlast the difference. So does the second of one millisecond, and
+    // the first makes room for it: no two of a conversation share a stamp, and
+    // the newest stays the newest (#369).
+    let mut names: Vec<Vec<u8>> = values.keys().filter(|name| put_at(name).is_some()).cloned().collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    let mut latest: HashMap<&[u8], u64> = HashMap::new();
+    let mut moves = Vec::new();
+    for name in &names {
+        let Some((at, id)) = put_at(name) else { continue };
+        let limit = latest.entry(id).or_insert(now);
+        let to = at.min(*limit);
+        *limit = to.saturating_sub(1);
+        if to != at {
+            moves.push((name, key(to, id)));
+        }
+    }
+    // Oldest first: each leaves its place before a newer one takes it.
+    for (name, to) in moves.into_iter().rev() {
+        if let Some(value) = values.remove(name) {
+            values.insert(to, value);
         }
     }
 }
@@ -252,6 +268,37 @@ mod tests {
         }
     }
 
+    /// A device let in again twice, with a message it had not read each time.
+    fn let_in_again_twice() -> (Identity, Vec<u8>, [Vec<u8>; 2]) {
+        let alice = Identity::new(b"1/alice").unwrap();
+        let bob = Identity::new(b"2/bob").unwrap();
+        let mut alices = Group::create(&alice).unwrap();
+        let mut let_in = || {
+            let invitation = alices.add_member(&alice, &bob.key_package().unwrap()).unwrap();
+            alices.accept_own_commit(&alice).unwrap();
+            let id = Group::join(&bob, &invitation.welcome).unwrap().id();
+            let unread = alices.encrypt(&alice, b"unread").unwrap();
+            alices.remove_members(&alice, &[b"2/bob"]).unwrap();
+            alices.accept_own_commit(&alice).unwrap();
+            (id, unread)
+        };
+        let (id, older) = let_in();
+        let (_, newer) = let_in();
+        let_in();
+        (bob, id, [older, newer])
+    }
+
+    /// Gives the two states the stamps of one millisecond, `at`: the second is
+    /// one ahead of the clock.
+    fn put_aside_within_one_millisecond(identity: &Identity, id: &[u8], at: u64) {
+        let mut values = identity.provider.storage().values.write().unwrap();
+        let names = names_of(&values, id);
+        assert_eq!(names.len(), 2, "two states were to be put aside");
+        let [newer, older] = [0, 1].map(|n| values.remove(&names[n]).unwrap());
+        values.insert(key(at, id), older);
+        values.insert(key(at + 1, id), newer);
+    }
+
     fn holds_any(values: &[u8]) -> bool {
         values.windows(LABEL.len()).any(|window| window == LABEL)
     }
@@ -298,6 +345,38 @@ mod tests {
         assert_eq!(names.len(), 2, "a wrong clock cost the keys");
         assert!(names.iter().all(|name| put_at(name).unwrap().0 <= now()), "kept for years");
         assert_eq!(Kept::decode(&values[&names[0]]).unwrap().epoch, 7, "the newest is not first any more");
+    }
+
+    /// The clock had not moved on when the device was written out (#369).
+    #[test]
+    fn two_states_put_aside_within_one_millisecond_both_open() {
+        let (bob, id, unread) = let_in_again_twice();
+        let at = now();
+        put_aside_within_one_millisecond(&bob, &id, at);
+        drop_expired_at(&mut bob.provider.storage().values.write().unwrap(), at);
+        let mut bobs = Group::load(&bob, &id).unwrap().unwrap();
+        for (which, message) in ["older", "newer"].iter().zip(&unread) {
+            let text = bobs.decrypt(&bob, message).unwrap_or_else(|e| panic!("the {which} is lost: {e:?}"));
+            assert_eq!(text.unwrap(), b"unread");
+        }
+    }
+
+    /// The oldest is the one let go of, so the order decides which keys are lost.
+    #[test]
+    fn another_conversation_does_not_change_which_state_is_newest() {
+        let (bob, id, _) = let_in_again_twice();
+        let at = now();
+        put_aside_within_one_millisecond(&bob, &id, at);
+        let mut values = bob.provider.storage().values.write().unwrap();
+        // Sorts after any conversation of the library's, whose names are shorter.
+        let other = [0xff; 32];
+        values.insert(key(at + 1, &other), Kept { epoch: 7, entries: Entries::new() }.encode());
+        drop_expired_at(&mut values, at);
+        let epochs: Vec<u64> =
+            names_of(&values, &id).iter().map(|name| Kept::decode(&values[name]).unwrap().epoch).collect();
+        assert_eq!(epochs.len(), 2, "a state is lost");
+        assert!(epochs[0] > epochs[1], "the newest is not first any more: {epochs:?}");
+        assert_eq!(names_of(&values, &other).len(), 1, "the other conversation lost its state");
     }
 
     #[test]
